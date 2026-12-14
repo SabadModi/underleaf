@@ -103,6 +103,68 @@ underleaf C:\notes\draft.md
 underleaf
 ```
 
+## Remote access and collaboration (Linux host)
+
+Run this on the computer that holds your projects. First open each **trusted** paper locally and let it
+compile once, so Tectonic caches its packages. Close the local window before sharing.
+
+```bash
+underleaf --remote --background ~/papers/thesis
+# Or start several projects with a picker in the top bar
+underleaf --remote --background ~/papers/thesis "$HOME/papers/Field notes"
+```
+
+Open the printed **owner link** in your other computer's browser. Keep it private. It controls the
+terminal and all projects you started together. Your files, compiler, Claude and Codex stay on the host.
+Use separate, non-nested folders and quote paths containing spaces.
+
+- The host needs an active Linux `tailscale0` interface. Each device needs [Tailscale access to the host and port](https://tailscale.com/docs/how-to/connect-to-devices).
+  Underleaf listens on that Tailscale IPv4 address only. Browsers may label the HTTP URL insecure because
+  [Tailscale encrypts the connection between devices](https://tailscale.com/docs/secure-networks) separately.
+  Use `--port 4310` if your network policy needs a fixed port.
+- Keep the host awake. With `--background`, copy the printed stop command too. Without it, keep the
+  terminal open and stop with Ctrl+C. Restarting the server invalidates every link.
+- To try sharing in two browser windows on the same machine, use `underleaf --collab ~/papers/thesis`.
+  Running `underleaf ~/papers/thesis` on the host joins an already shared folder as owner. With no
+  shared session for that folder it starts the usual local editor. Session links are stored in a
+  private user runtime directory outside the project.
+
+### Invite a coauthor
+
+Open **Share**, check **Files guests can read**, enter a collaborator’s name, and choose **Viewer** or
+**Editor**. Click **Create link** and **Copy link**. Each named invitation can be renamed or revoked
+independently. Anyone who receives that link can join under the assigned name.
+
+Click your name in the toolbar to see who is online. As owner, you can rename yourself and other people.
+Your owner link and each named link keep the same display name and cursor color across refreshes and
+devices. Multiple tabs count as one person and have separate cursors. For an open group, use **General
+links**. Each browser on a general link can set its own name, remembered on refresh while the server runs.
+
+Both roles can read the listed files and download the PDF. New files of supported types become visible
+automatically, including text, CSV, data, image and PDF files. Keep private material outside this folder.
+Editors can also change existing `.tex`, `.ltx`, `.bib`, `.md` and `.markdown` files and recompile.
+Only the owner can create files, change the main file, manage invitations or use the terminal.
+
+Anyone with a link and network access can use it. **Revoke** disconnects everyone using that specific link. Share only with trusted people. Edits save directly to disk. Review changed files before
+running them locally or giving agents instructions based on their contents.
+
+Yjs merges simultaneous edits and shows cursors. Keep the tab open during a connection loss. Underleaf
+retains inactive documents for ten minutes to help reconnect. If the document has expired and your edits
+are unsaved, copy them from the locked editor before reloading.
+
+For large repositories, open the paper subfolder when possible. The file picker indexes up to
+3,000 files and scans up to 128 directories. At the limit, external changes are tracked for indexed
+files only. This keeps large datasets from exhausting the host’s file watches.
+
+### Shared builds
+
+The regular PDF preview updates for everyone. TeXpresso stays local. Shared text editing has a 2 MB
+limit per file. Shared builds run offline in `.underleaf/remote/` using Python 3 at `/usr/bin/python3`,
+Linux Landlock ABI 3 or newer and libseccomp. The host must be x86-64 or ARM64. If isolation is
+unavailable, compilation stops. The compiler sees shared inputs, build output and runtime resources.
+Missing packages, linked files and some Markdown figure paths can prevent a shared build. To cache new
+packages, compile a trusted copy locally.
+
 ## Optional: live preview (Linux with X11)
 
 The **Live** button re-renders on every keystroke using TeXpresso, which is built from source (no sudo,
@@ -151,7 +213,7 @@ Build output lives in `<project>/.underleaf/` (git-ignored automatically): the P
 
 ## How it's put together
 
-- `server.js`: Node server on 127.0.0.1 with a random port and access token. Runs Tectonic, parses errors and SyncTeX, watches the folder, hosts the `claude` terminal (node-pty) and drives TeXpresso over its JSON protocol.
+- `server.js`: Node server on 127.0.0.1 by default with a random port and access token. Runs Tectonic, parses errors and SyncTeX, watches the folder, hosts the `claude` terminal (node-pty) and drives TeXpresso over its JSON protocol.
 - `src/`: the browser app (CodeMirror, pdf.js, xterm.js), bundled by `node build.mjs` into `public/assets/`.
 - `bin/underleaf`, `bin/underleaf.cmd`: launchers; the app opens in a Chrome/Chromium `--app` window with its own profile.
 - `bin/x11-window.py`: tiny X11 helper behind the header's minimize/maximize/close buttons (the system title bar is removed; start with `--titlebar` to keep it) and the focus hand-back from TeXpresso's window.

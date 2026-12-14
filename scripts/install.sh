@@ -17,7 +17,7 @@ if [[ ${#missing[@]} -gt 0 ]]; then
 fi
 
 cd "$APP_DIR"
-[[ -d node_modules ]] || npm install --no-audit --no-fund
+npm install --no-audit --no-fund
 "$NODE" build.mjs
 
 mkdir -p "$HOME/.local/bin" "$HOME/.local/share/applications" "$HOME/.local/share/icons/hicolor/scalable/apps"

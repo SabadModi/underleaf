@@ -15,6 +15,7 @@
       <span class="wordmark">underleaf</span>
     </div>
     <nav class="crumb" aria-label="Current file">
+      <select id="project-picker" aria-label="Open project" hidden></select>
       <span id="project-name" class="project"></span>
       <span class="slash">/</span>
       <span id="file-name" class="file"></span>
@@ -22,6 +23,10 @@
     </nav>
     <div class="spacer"></div>
     <div class="actions">
+      <button id="people" aria-haspopup="dialog" hidden></button>
+      <button id="btn-share" class="btn" hidden>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="6" cy="5" r="2.5"/><path d="M1.5 14v-1a4.5 4.5 0 0 1 9 0v1M13 5v5m-2.5-2.5h5"/></svg>Share
+      </button>
       <button id="btn-review" class="btn review-btn" hidden title="Review the changes Claude made">
         <span class="claude-mark" aria-hidden="true">✻</span>Review changes<span id="btn-review-count" class="count">0</span>
       </button>
@@ -154,6 +159,46 @@
 
   <div class="offline-banner">Lost connection to Underleaf. Reconnecting…</div>
 </div>
+
+<dialog class="sharing-dialog" id="members" aria-labelledby="members-title">
+  <div class="share-head">
+    <h2 id="members-title">People online</h2>
+    <button class="icon-btn" aria-label="Close" id="members-close">×</button>
+  </div>
+  <div id="members-list"></div>
+  <p id="members-status" role="status"></p>
+</dialog>
+
+<dialog class="sharing-dialog" id="share" aria-labelledby="share-title">
+  <div class="share-head">
+    <h2 id="share-title">Share project</h2>
+    <button class="icon-btn" aria-label="Close" id="share-close">×</button>
+  </div>
+  <p id="share-scope"></p>
+  <details id="shared-files">
+    <summary>Files guests can read</summary>
+    <ul></ul>
+  </details>
+  <form id="invite-form" hidden>
+    <label for="invite-name">Invite by name</label>
+    <div class="share-head">
+      <input id="invite-name" required maxlength="32" placeholder="Collaborator’s name" autocomplete="off">
+      <select id="invite-role" aria-label="Access">
+        <option value="viewer">Viewer</option>
+        <option value="editor">Editor</option>
+      </select>
+      <button class="btn primary">Create link</button>
+    </div>
+    <p id="role-hint"></p>
+  </form>
+  <div id="named-links"></div>
+  <details id="general-links">
+    <summary>General links</summary>
+    <div id="share-links"></div>
+  </details>
+  <p class="share-note">Anyone with a named link can join as that person. Share it privately. Keep your own address secret because it gives terminal access.</p>
+  <p id="share-status" role="status"></p>
+</dialog>
 
 <div id="ask" class="ask" hidden>
   <div class="ask-top"><span class="claude-mark" aria-hidden="true">✻</span><span id="ask-context" class="ask-context"></span></div>

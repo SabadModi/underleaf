@@ -463,10 +463,63 @@ button.toast { font: inherit; color: var(--ink); text-align: left; }
 .app.offline .offline-banner { opacity: 1; transform: translate(-50%, 0); }
 
 @media (max-width: 900px) {
-  .workspace { grid-template-columns: 0 0 minmax(0, 1fr) 1px 45%; }
-  .sidebar { display: none; }
+  .workspace { grid-template-columns: minmax(0, 1fr) 1px 45%; }
+  .sidebar, .gutter[data-resize='sidebar'] { display: none; }
   .crumb .project, .crumb .slash, .chips { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important; transition: none !important; }
+}
+
+/* Collaborative projects */
+#project-picker {
+  max-width: 170px; min-width: 78px; border: 1px solid var(--rule-strong);
+  background: var(--panel); border-radius: 6px; padding: 4px; color: var(--ink); font: inherit;
+}
+#people {
+  display: flex; align-items: center; gap: 5px; padding: 0 7px; border-radius: 6px;
+  color: var(--ink-2); white-space: nowrap; font-size: 12px;
+}
+#people:hover { color: var(--ink); background: var(--raise); }
+#people span { max-width: 115px; overflow: hidden; text-overflow: ellipsis; }
+#people::before, .person::before {
+  content: ''; flex: none; background: var(--peer-color); width: 8px; height: 8px; border-radius: 50%;
+}
+.sharing-dialog {
+  width: min(474px, 94vw); max-height: 90vh; color: var(--ink); border: 1px solid var(--rule-strong);
+  background: var(--panel); border-radius: 13px; padding: 22px 24px 16px; box-shadow: 0 18px 70px #0009;
+}
+.sharing-dialog::backdrop { background: #07090cb3; }
+.sharing-dialog h2 { font-size: 18px; font-weight: 600; margin: 0 auto 0 0; overflow-wrap: anywhere; }
+.sharing-dialog details { margin-top: 10px; font-size: 12px; color: var(--ink-2); }
+.sharing-dialog summary { cursor: pointer; }
+#shared-files ul { max-height: 115px; overflow: auto; padding-left: 20px; overflow-wrap: anywhere; font: 12px/1.6 var(--mono); }
+.sharing-dialog .icon-btn { font-size: 23px; }
+.share-head { display: flex; align-items: center; gap: 8px; }
+.share-head > :first-child { margin-right: auto; min-width: 0; }
+.sharing-dialog p { color: var(--ink-2); margin: 6px 0 0; line-height: 1.5; }
+.sharing-dialog section, #members-list > * { padding: 12px 0; border-top: 1px solid var(--rule-strong); }
+#members-list { margin-top: 18px; }
+.person strong { display: block; overflow-wrap: anywhere; }
+.person small { color: var(--ink-2); text-transform: capitalize; }
+.sharing-dialog input, .sharing-dialog select {
+  min-width: 0; height: 32px; font: inherit; color: var(--ink); border: 1px solid var(--rule-strong);
+  background: var(--desk); border-radius: 6px; padding: 0 8px;
+}
+.sharing-dialog input { flex: 1; }
+.sharing-dialog input[readonly] { width: 100%; margin-top: 8px; font: 12px var(--mono); color: var(--ink-2); }
+#invite-form { margin: 16px 0; }
+#invite-form label { display: block; font-weight: 600; margin-bottom: 6px; }
+#invite-form select, .sharing-dialog .btn { flex: none; }
+#invite-form .btn { height: 32px; }
+#general-links { border-block: 1px solid var(--rule-strong); padding: 12px 0; }
+#general-links[open] summary { margin-bottom: 12px; }
+#role-hint, #general-links summary { font-size: 12px; }
+.sharing-dialog .btn.small:last-child, .sharing-dialog p[role="status"] { color: var(--leaf-hi); }
+#share .share-note { font-size: 12px; margin-top: 14px; }
+.sharing-dialog p[role="status"]:empty { display: none; }
+body:is([data-role="editor"], [data-role="viewer"]) :is(#btn-claude,#btn-new-file,.keys,#issues-fix,#raw-toggle,#pt-ask,#hl-ask,.set-main) { display: none; }
+@media (max-width: 1100px) {
+  body[data-role] .wordmark { display: none; }
+  #people span { max-width: 65px; }
 }

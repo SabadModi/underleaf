@@ -1,3 +1,5 @@
+import { SharedFile } from './collab.js';
+import { setupSharing } from './sharing.js';
 import { EditorState, Annotation, StateEffect, StateField } from '@codemirror/state';
 import {
   EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, dropCursor,
@@ -18,7 +20,7 @@ import { PdfMarks, readPdfSelection } from './pdfmarks.js';
 import { computeChanges, keepChange, undoChange, describe, sectionAt, markedText, excerpts } from './review.js';
 
 const $ = (id) => document.getElementById(id);
-const token = new URLSearchParams(location.search).get('t');
+const token = encodeURIComponent(new URLSearchParams(location.hash.slice(1)).get('t') || new URLSearchParams(location.search).get('t') || '');
 const External = Annotation.define();
 const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 const isMarkdown = (p) => /\.(md|markdown)$/i.test(p || '');
@@ -28,7 +30,7 @@ const store = {
 };
 
 const app = {
-  root: '', name: '', main: null, files: [], current: null,
+  root: '', name: '', main: null, files: [], current: null, remote: false, role: null,
   docs: new Map(), // path -> { state, seq, dirty, timer, scroll, binary }
   compile: null, pdfVersion: -1, citations: [],
   reviews: new Map(), // path -> { base }: the text from before outside edits (Claude) that are not reviewed yet
@@ -45,6 +47,7 @@ let ws = null;
 const handlers = {};
 const pending = new Map();
 const outbox = [];
+const isOwner = () => app.role === 'owner';
 
 function send(msg) {
   if (ws?.readyState === 1) ws.send(JSON.stringify(msg));
@@ -64,6 +67,7 @@ function rpc(msg, timeout = 3000) {
 }
 
 function request(msg, replyType) {
+  if (ws?.readyState !== WebSocket.OPEN) return Promise.resolve(null);
   return new Promise((resolve) => {
     const key = `${replyType}:${msg.path}`;
     if (!pending.has(key)) pending.set(key, []);
@@ -72,11 +76,17 @@ function request(msg, replyType) {
   });
 }
 
+// This ID distinguishes browsers on a general link. It grants no permissions.
+const browserId = store.get('browserId') || Array.from(crypto.getRandomValues(new Uint8Array(16)),
+  b => b.toString(16).padStart(2, '0')).join('');
+store.set('browserId', browserId);
+
 function connect() {
-  ws = new WebSocket(`ws://${location.host}/ws?t=${token}`);
+  const scheme = location.protocol === 'https:' ? 'wss:' : 'ws:';
+  ws = new WebSocket(`${scheme}//${location.host}/ws?t=${token}`);
   ws.onopen = () => {
     $('app').classList.remove('offline');
-    send({ type: 'hello' });
+    send({ type: 'hello', browserId });
     while (outbox.length) send(outbox.shift());
   };
   ws.onmessage = (e) => {
@@ -86,7 +96,7 @@ function connect() {
       rpcWaiters.delete(m.rid);
       return;
     }
-    const key = `${m.type}:${m.path}`;
+    const key = `${m.type === 'collab-error' ? 'collab-opened' : m.type}:${m.path}`;
     const waiting = pending.get(key);
     if (waiting?.length) {
       waiting.shift()(m);
@@ -95,8 +105,16 @@ function connect() {
     }
     handlers[m.type]?.(m);
   };
-  ws.onclose = () => {
+  ws.onclose = (event) => {
     $('app').classList.add('offline');
+    for (const waiting of pending.values()) for (const resolve of waiting) resolve(null);
+    pending.clear();
+    for (const d of app.docs.values()) if (d.shared) d.shared.online = false;
+    if (event.code === 4003) {
+      document.querySelector('.offline-banner').textContent = 'Link expired or revoked. Ask the host for a new link.';
+      for (const path of app.docs.keys()) lockFile(path);
+      return;
+    }
     setTimeout(connect, 1200);
   };
 }
@@ -138,7 +156,7 @@ const completionContext = () => {
   return { labels: [...labels].sort(), citations: app.citations };
 };
 
-function makeState(path, content) {
+function makeState(path, content, shared = null, readOnly = shared?.editable === false) {
   const isTex = /\.(tex|ltx|sty|cls|bib|tikz)$/i.test(path);
   return EditorState.create({
     doc: content,
@@ -149,14 +167,16 @@ function makeState(path, content) {
         { key: 'Mod-k', run: () => { openAsk(); return true; } },
         { key: 'Alt-Enter', run: () => { forwardSync(); return true; } },
       ]),
-      lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), history(), foldGutter(),
+      lineNumbers(), highlightActiveLineGutter(), highlightSpecialChars(), foldGutter(),
+      readOnly ? [EditorState.readOnly.of(true), EditorView.editable.of(false), EditorView.contentAttributes.of({ tabindex: '0' })] : [],
+      shared ? shared.extensions() : history(),
       drawSelection(), dropCursor(), EditorState.allowMultipleSelections.of(true), indentOnInput(),
       bracketMatching(), closeBrackets(), rectangularSelection(), crosshairCursor(), highlightActiveLine(),
       highlightSelectionMatches(), lintGutter(), search({ top: false }), EditorView.lineWrapping, indentUnit.of('  '),
       autocompletion({ override: isTex ? [latexCompletions(completionContext)] : [], icons: false }),
       isTex ? [latexLanguage, latexHighlight] : isMarkdown(path) ? markdownSupport : [],
       editorTheme, flashField, reviewMarks,
-      keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...historyKeymap, ...foldKeymap, ...completionKeymap, indentWithTab]),
+      keymap.of([...closeBracketsKeymap, ...defaultKeymap, ...searchKeymap, ...(shared ? [] : historyKeymap), ...foldKeymap, ...completionKeymap, indentWithTab]),
       EditorView.updateListener.of((u) => onEditorUpdate(path, u)),
     ],
   });
@@ -164,9 +184,20 @@ function makeState(path, content) {
 
 const view = new EditorView({ parent: $('editor'), state: EditorState.create({ doc: '' }) });
 
+// Yjs renders peer cursors as non-editable widgets. CodeMirror ignores a
+// direct click on a widget, so typing could land at the previous selection.
+view.contentDOM.addEventListener('click', (event) => {
+  const caret = event.target.closest('.cm-ySelectionCaret');
+  if (!caret || event.button || event.detail !== 1 || event.shiftKey || event.ctrlKey || event.metaKey || event.altKey) return;
+  if (!window.getSelection()?.isCollapsed) return;
+  view.focus();
+  view.dispatch({ selection: { anchor: view.posAtDOM(caret) }, userEvent: 'select.pointer' });
+});
+
 function docText(path) {
   const d = app.docs.get(path);
   if (!d || d.binary) return '';
+  if (d.shared) return d.shared.text.toString();
   return (path === app.current ? view.state : d.state).doc.toString();
 }
 
@@ -178,6 +209,7 @@ function onEditorUpdate(path, u) {
   if (!local.length) return;
   if (local.some((tr) => tr.isUserEvent('input') || tr.isUserEvent('delete'))) app.lastTyped = Date.now();
   if (app.reviews.has(path)) scheduleReviewRefresh();
+  if (app.remote) return; // SharedFile sends incremental updates, including undo and redo.
   if (app.liveSending && !d.liveSynced) {
     // TeXpresso hasn't seen this file from the editor yet: send it whole.
     send({ type: 'live-open', path, content: u.state.doc.toString() });
@@ -201,45 +233,118 @@ function onEditorUpdate(path, u) {
 
 function save(path, immediate = false) {
   const d = app.docs.get(path);
-  if (!d || d.binary) return;
+  if (!d || d.binary || app.remote) return;
   clearTimeout(d.timer);
   d.seq++;
   send({ type: 'save', path, content: docText(path), seq: d.seq, immediate });
 }
 
 function flushSaves() {
+  if (app.remote) {
+    if ([...app.docs.values()].some((d) => d.shared && d.dirty)) send({ type: 'collab-flush' });
+    return;
+  }
   for (const [p, d] of app.docs) if (d.dirty) save(p, true);
 }
 
 handlers.saved = (m) => {
   const d = app.docs.get(m.path);
-  if (d && m.seq >= d.seq) d.dirty = false;
+  if (d?.shared) {
+    d.shared.saved(m.seq);
+    d.dirty = d.shared.pending.size > 0;
+  } else if (d && !app.remote && m.seq >= d.seq) d.dirty = false;
   if (![...app.docs.values()].some((x) => x.dirty)) setSaveState('saved');
 };
 
 function setSaveState(s) {
   const el = $('save-state');
+  const d = app.docs.get(app.current);
   el.dataset.state = s;
-  el.textContent = s === 'saved' ? 'Saved' : 'Saving…';
+  el.textContent = s === 'dirty' ? 'Saving…' : 'Saved';
+  if (d?.locked || d?.shared?.editable === false) el.textContent = d.dirty ? 'Not saved' : 'Read only';
 }
 
 function recompile() {
+  if (!app.role || app.role === 'viewer') return;
   flushSaves();
   send({ type: 'compile' });
 }
 
-async function openFile(path, { focus = true, restoreScroll = true } = {}) {
-  if (!path) return;
-  if (app.current === path) return;
-  const prev = app.docs.get(app.current);
-  if (prev && !prev.binary) { prev.state = view.state; prev.scroll = view.scrollDOM.scrollTop; }
+// Preserve a local copy if a file disappears or the server can no longer
+// accept its edits. Never send an old document's updates into a new one.
+function lockFile(path) {
+  const d = app.docs.get(path);
+  if (!d?.shared) return;
+  d.state = makeState(path, docText(path), null, true);
+  d.locked = true;
+  d.shared.destroy();
+  d.shared = null;
+  if (app.current === path) {
+    view.setState(d.state);
+    setSaveState('saved');
+  }
+}
 
-  let d = app.docs.get(path);
-  if (!d) {
-    const m = await request({ type: 'open', path }, 'opened');
-    if (m.binary) d = { binary: true };
-    else d = { state: makeState(path, m.content), seq: 0, dirty: false, scroll: 0 };
-    app.docs.set(path, d);
+function newSharedFile(path, clientID) {
+  return new SharedFile(path, send, () => {
+    app.docs.get(path).dirty = true;
+    setSaveState('dirty');
+  }, clientID);
+}
+
+async function loadFile(path, previous = null) {
+  let shared = previous?.shared || (app.remote ? newSharedFile(path) : null);
+  const m = shared
+    ? await request(shared.open(), 'collab-opened')
+    : await request({ type: 'open', path }, 'opened');
+  if (!m || m.type === 'collab-error' || m.binary) {
+    if (!previous) shared?.destroy();
+    if (m?.type === 'collab-error') handlers['collab-error'](m);
+    if (m?.binary) return { binary: true };
+    return null;
+  }
+  if (shared) {
+    const editable = !!m.editable && (isOwner() || (app.role === 'editor' && /\.(tex|ltx|bib|md|markdown)$/i.test(path)));
+    if (previous && (m.epoch !== shared.epoch || shared.editable !== editable)) {
+      if (previous.dirty) {
+        lockFile(path);
+        toast(`${path} changed while disconnected. Copy your unsaved edits before reloading.`, 'error');
+        return null;
+      }
+      shared.destroy();
+      shared = newSharedFile(path, shared.doc.clientID);
+    }
+    shared.sync(m, app.user, editable);
+    if (previous && app.reviews.delete(path)) refreshReview();
+    if (previous?.shared === shared) return previous;
+  }
+  const state = makeState(path, shared ? shared.text.toString() : m.content, shared);
+  return { shared, state, seq: 0, dirty: false, scroll: 0 };
+}
+
+const opening = new Map();
+async function getFile(path) {
+  if (app.docs.has(path)) return app.docs.get(path);
+  if (!opening.has(path)) {
+    opening.set(path, loadFile(path).then((d) => {
+      if (d) app.docs.set(path, d);
+      return d;
+    }).finally(() => opening.delete(path)));
+  }
+  return opening.get(path);
+}
+
+async function openFile(path, { focus = true, restoreScroll = true } = {}) {
+  if (!path || app.current === path) return;
+  const cached = app.docs.get(path);
+  if (cached?.locked && !cached.dirty) app.docs.delete(path);
+  const d = await getFile(path);
+  if (!d) return;
+  const prev = app.docs.get(app.current);
+  if (prev && !prev.binary) {
+    prev.state = view.state;
+    prev.scroll = view.scrollDOM.scrollTop;
+    prev.shared?.activate(false);
   }
   app.current = path;
   store.set(`lastFile:${app.root}`, path);
@@ -247,17 +352,25 @@ async function openFile(path, { focus = true, restoreScroll = true } = {}) {
   $('image-view').hidden = !d.binary;
   $('editor').hidden = !!d.binary;
   if (d.binary) {
+    if (app.remote) view.setState(EditorState.create());
     const isImage = /\.(png|jpe?g|gif|svg|webp)$/i.test(path);
     $('image-view').innerHTML = isImage
       ? `<img alt="${escapeHtml(path)}" src="/raw?t=${token}&p=${encodeURIComponent(path)}">`
       : `<p>${escapeHtml(path)} is not a text file, so it can't be edited here.</p>`;
   } else {
+    if (d.shared) {
+      // Inactive files retain editor state but only the active view observes Y.Text.
+      const old = d.state.doc.toString(), text = d.shared.text.toString();
+      if (old !== text) d.state = d.state.update({ changes: minimalChange(old, text) }).state;
+      d.shared.activate(true);
+    }
     view.setState(d.state);
     applyDiagnostics();
     if (restoreScroll) requestAnimationFrame(() => { view.scrollDOM.scrollTop = d.scroll || 0; });
     if (focus) view.focus();
     markEditorChanges();
   }
+  if (app.remote) setSaveState([...app.docs.values()].some((x) => x.dirty) ? 'dirty' : 'saved');
   renderTree();
 }
 
@@ -282,6 +395,9 @@ function minimalChange(old, next) {
   while (start < min && old.charCodeAt(start) === next.charCodeAt(start)) start++;
   let endOld = old.length, endNew = next.length;
   while (endOld > start && endNew > start && old.charCodeAt(endOld - 1) === next.charCodeAt(endNew - 1)) { endOld--; endNew--; }
+  // Keep each UTF-16 surrogate pair intact across an undo or a remote splice.
+  if (start && /[\uDC00-\uDFFF]/.test(old[start])) start--;
+  if (endOld < old.length && /[\uDC00-\uDFFF]/.test(old[endOld])) { endOld++; endNew++; }
   return { from: start, to: endOld, insert: next.slice(start, endNew) };
 }
 
@@ -289,7 +405,7 @@ const stateOf = (path) => (path === app.current ? view.state : app.docs.get(path
 
 function currentText(path) {
   const d = app.docs.get(path);
-  if (d && !d.binary) return stateOf(path).doc.toString();
+  if (d && !d.binary) return docText(path);
   return app.diskText.get(path) ?? null;
 }
 
@@ -321,6 +437,10 @@ function applyExternal(path, content, previous = null) {
 // Replace a file's text as if the user edited it: saved to disk and recompiled.
 function setFileText(path, text) {
   const d = app.docs.get(path);
+  if (app.remote) {
+    if (d?.shared?.editable) d.shared.replace(minimalChange(docText(path), text));
+    return;
+  }
   if (d && !d.binary) {
     const st = stateOf(path);
     const spec = { changes: minimalChange(st.doc.toString(), text) };
@@ -598,9 +718,42 @@ $('rv-undo-all').onclick = () => {
   refreshReview();
 };
 
-handlers['file-changed'] = (m) => {
+handlers['collab-awareness'] = (m) => app.docs.get(m.path)?.shared?.presence(m);
+
+handlers['collab-error'] = (m) => {
+  lockFile(m.path);
+  toast(m.message || 'Unable to sync this file.', 'error');
+};
+
+handlers['collab-removed'] = (m) => {
+  if (app.docs.get(m.path)?.shared?.epoch === m.epoch) lockFile(m.path);
+};
+
+function reviewExternal(path, before) {
+  if (!isOwner() || before == null || before === docText(path)) return;
+  if (!app.reviews.has(path)) app.reviews.set(path, { base: before });
+  refreshReview();
+  if (Date.now() - app.lastTyped > 3000) openReview();
+}
+
+handlers['collab-update'] = (m) => {
+  const d = app.docs.get(m.path);
+  if (!d?.shared || d.shared.epoch !== m.epoch) return;
+  const before = m.external ? docText(m.path) : null;
+  d.shared.apply(m);
   if (m.path.endsWith('.bib')) loadCitations();
-  applyExternal(m.path, m.content, m.previous);
+  if (m.external) reviewExternal(m.path, before);
+  // A review contains a snapshot. Never let Undo all roll back a peer's edits.
+  else if (app.reviews.delete(m.path)) refreshReview();
+};
+
+handlers['file-changed'] = async (m) => {
+  if (m.path.endsWith('.bib')) loadCitations();
+  if (!app.remote) return applyExternal(m.path, m.content, m.previous);
+  if (!isOwner() || app.docs.has(m.path)) return;
+  // Subscribe before offering undo, including for an agent edit in an unopened file.
+  const d = await getFile(m.path);
+  if (d?.shared && docText(m.path) === m.content.replace(/\r\n?/g, '\n')) reviewExternal(m.path, m.previous?.replace(/\r\n?/g, '\n'));
 };
 
 handlers['file-deleted'] = (m) => {
@@ -611,7 +764,7 @@ handlers['file-deleted'] = (m) => {
 async function revealLines(path, from, to = from, { focus = true, select = true } = {}) {
   if (!app.files.includes(path)) return;
   await openFile(path, { focus, restoreScroll: false });
-  if (app.docs.get(path)?.binary) return;
+  if (app.current !== path || app.docs.get(path)?.binary) return;
   const doc = view.state.doc;
   const a = doc.line(clamp(from, 1, doc.lines));
   const b = doc.line(clamp(to, from, doc.lines));
@@ -750,7 +903,7 @@ function renderTree() {
       row.tabIndex = 0;
       row.innerHTML = `<span class="ficon">${ICON.tex}</span><span class="tree-name">${escapeHtml(name)}</span>` +
         (f === app.main ? '<span class="main-badge" title="Compiled as the main document">main</span>'
-          : kind === 'tex' || kind === 'md' ? '<button class="set-main" title="Compile this file as the main document">set main</button>' : '');
+          : isOwner() && (kind === 'tex' || kind === 'md') ? '<button class="set-main" title="Compile this file as the main document">set main</button>' : '');
       row.onclick = (e) => {
         if (e.target.closest('.set-main')) { send({ type: 'set-main', path: f }); return; }
         openFile(f);
@@ -778,9 +931,11 @@ handlers.files = (m) => {
 };
 
 $('btn-new-file').onclick = async () => {
+  if (!isOwner()) return;
   const p = prompt('New file path, relative to the project (e.g. sections/intro.tex)');
   if (!p) return;
   const m = await request({ type: 'create', path: p.trim() }, 'created');
+  if (!m) return;
   app.files = [...new Set([...app.files, m.path])].sort();
   openFile(m.path);
 };
@@ -791,8 +946,8 @@ function loadCitations() {
   citeTimer = setTimeout(async () => {
     const out = [];
     for (const f of app.files.filter((x) => x.endsWith('.bib'))) {
-      const m = await request({ type: 'open', path: f }, 'opened');
-      if (m.content) out.push(...scanBib(m.content));
+      const content = app.docs.get(f)?.shared ? docText(f) : (await request({ type: 'open', path: f }, 'opened'))?.content;
+      if (content) out.push(...scanBib(content));
     }
     app.citations = out;
   }, 300);
@@ -968,7 +1123,7 @@ async function followPdf() {
   const r = await rpc({ type: 'link-from-pdf', page: at.page, frac: at.frac });
   if (!r?.path || scrollDriver !== 'pdf' || !app.files.includes(r.path)) return;
   if (r.path !== app.current) await openFile(r.path, { focus: false, restoreScroll: false });
-  if (app.docs.get(r.path)?.binary) return;
+  if (app.current !== r.path || app.docs.get(r.path)?.binary) return;
   const doc = view.state.doc;
   const pos = doc.line(clamp(r.line, 1, doc.lines)).from;
   view.dispatch({ effects: EditorView.scrollIntoView(pos, { y: 'start', yMargin: Math.round(view.scrollDOM.clientHeight * 0.3) }) });
@@ -1112,6 +1267,7 @@ let termOpened = false;
 // A replay contains the terminal queries the agent made at startup; xterm must not answer them again as typed input.
 let replaying = false;
 async function ensureTerminal() {
+  if (!isOwner()) return;
   if (!termOpened) {
     try { await document.fonts.load('13px "JetBrains Mono Variable"'); } catch {}
     term.open($('terminal'));
@@ -1151,6 +1307,7 @@ handlers['term-exit'] = () => {
 handlers['agent'] = (m) => { app.agent = m.agent; app.terminalExited = false; renderAgent(); };
 
 function setClaudeOpen(open) {
+  if (!isOwner()) return;
   app.claudeOpen = open;
   store.set('claudeOpen', open);
   $('left').classList.toggle('claude-hidden', !open);
@@ -1162,6 +1319,7 @@ $('btn-term-close').onclick = () => { setClaudeOpen(false); view.focus(); };
 $('btn-term-restart').onclick = () => { app.terminalExited = false; send({ type: 'term-restart' }); term.focus(); };
 
 async function sendToClaude(text) {
+  if (!isOwner()) return;
   flushSaves();
   if (!app.claudeOpen) setClaudeOpen(true);
   await ensureTerminal();
@@ -1178,7 +1336,8 @@ function fixErrorsWithClaude() {
   const errs = app.compile?.errors || [];
   if (!errs.length) return;
   const sample = errs.slice(0, 4).map((e) => `${e.file || e.rawFile || '?'}${e.line ? ':' + e.line : ''} ${e.message}`).join('; ');
-  sendToClaude(`The LaTeX build of ${app.main} has ${errs.length} error(s): ${sample}. The full list is in .underleaf/errors.txt and the log is in .underleaf/. Please fix them with minimal changes.`);
+  const build = app.remote ? '.underleaf/remote' : '.underleaf';
+  sendToClaude(`The LaTeX build of ${app.main} has ${errs.length} error(s): ${sample}. The full list is in ${build}/errors.txt and the log is in ${build}/. Please fix them with minimal changes.`);
 }
 $('chip-fix').onclick = fixErrorsWithClaude;
 $('chip-review').onclick = () => {
@@ -1192,6 +1351,7 @@ $('chip-ask').onclick = () => openAsk();
 // A target is { label, anchor: {left, top, bottom}, message(question) }.
 let askTarget = null;
 function showAsk(target) {
+  if (!isOwner()) return;
   askTarget = target;
   $('ask-context').textContent = target.label;
   const box = $('ask');
@@ -1214,6 +1374,7 @@ function hideAsk({ keepMark = false } = {}) {
 }
 
 function openAsk() {
+  if (!isOwner()) return;
   const pdfSel = readPdfSelection(pdfView);
   if (pdfSel) return askAboutPdfSelection(pdfSel);
   if (!app.current || app.docs.get(app.current)?.binary) return;
@@ -1278,16 +1439,17 @@ for (const g of document.querySelectorAll('.gutter')) {
 // ------------------------------------------------------------------ global keys, toasts, init
 
 window.addEventListener('keydown', (e) => {
+  if (e.target.closest?.('dialog')) return;
   const mod = e.ctrlKey || e.metaKey;
   const key = e.key.toLowerCase();
   let handled = true;
   if (mod && !e.shiftKey && key === 's') recompile();
-  else if (mod && e.key === '`') {
+  else if (isOwner() && mod && e.key === '`') {
     setClaudeOpen(!app.claudeOpen);
     if (app.claudeOpen) setTimeout(() => term.focus(), 50);
     else view.focus();
   } else if (mod && e.shiftKey && key === 'l') toggleLive();
-  else if (mod && !e.shiftKey && key === 'k' && readPdfSelection(pdfView)) { hideTools(); openAsk(); }
+  else if (isOwner() && mod && !e.shiftKey && key === 'k' && readPdfSelection(pdfView)) { hideTools(); openAsk(); }
   else if (e.key === 'Escape' && tools) hideTools();
   else if (e.key === 'Escape' && !$('review').hidden && !e.target.closest?.('#ask')) { closeReview(); view.focus(); }
   else handled = false;
@@ -1295,9 +1457,16 @@ window.addEventListener('keydown', (e) => {
   if (e.key === 'Escape' && !$('issues-panel').hidden) $('issues-panel').hidden = true;
 }, true);
 
-window.addEventListener('beforeunload', flushSaves);
+window.addEventListener('beforeunload', (event) => {
+  flushSaves();
+  if (app.remote && [...app.docs.values()].some((d) => d.dirty && !d.shared?.online)) event.preventDefault();
+});
 
-handlers.toast = (m) => toast(m.text, m.level);
+handlers.toast = (m) => {
+  const status = document.querySelector('dialog[open] [role="status"]');
+  if (status) status.textContent = m.text;
+  else toast(m.text, m.level);
+};
 function toast(text, level = 'info', onClick = null) {
   const el = document.createElement(onClick ? 'button' : 'div');
   el.className = `toast ${level}` + (onClick ? ' clickable' : '');
@@ -1324,14 +1493,28 @@ document.querySelector('.topbar').addEventListener('dblclick', (e) => {
   if (!$('win-controls').hidden && !e.target.closest('button, a, nav')) send({ type: 'win', action: 'maximize' });
 });
 
+const initSharing = setupSharing({ send, handlers, app });
+
 handlers.init = async (m) => {
   const first = !app.root;
-  Object.assign(app, { root: m.root, name: m.name, files: m.files, main: m.main, texpresso: m.texpresso, agents: m.agents, agent: m.agent });
-  renderAgent();
-  document.title = `underleaf-window:${winKey}`;
-  send({ type: 'window-hello', key: winKey });
-  clearTimeout(titleTimer);
-  titleTimer = setTimeout(() => { document.title = `${m.name} — Underleaf`; }, 8000);
+  Object.assign(app, { root: m.root, name: m.name, files: m.files, main: m.main, texpresso: !m.remote && m.texpresso,
+    agents: m.agents || [], agent: m.agent, remote: !!m.remote, role: m.remote ? m.role : 'owner', user: m.user });
+  initSharing(m);
+  $('btn-compile').hidden = app.role === 'viewer';
+  $('btn-new-file').hidden = !isOwner();
+  if (isOwner()) renderAgent();
+  else {
+    app.claudeOpen = false;
+    $('left').classList.add('claude-hidden');
+  }
+  if (app.remote) {
+    document.title = `${app.name} — Underleaf`;
+  } else {
+    document.title = `underleaf-window:${winKey}`;
+    send({ type: 'window-hello', key: winKey });
+    clearTimeout(titleTimer);
+    titleTimer = setTimeout(() => { document.title = `${m.name} — Underleaf`; }, 8000);
+  }
   $('project-name').textContent = m.name;
   $('project-name').title = m.root;
   showLiveButton();
@@ -1342,17 +1525,31 @@ handlers.init = async (m) => {
   if (first) {
     const last = store.get(`lastFile:${m.root}`, null);
     await openFile(last && m.files.includes(last) ? last : m.main);
+  } else if (app.remote) {
+    // Restore subscriptions before sending any unacknowledged local edits.
+    for (const [path, d] of app.docs) {
+      if (!d.shared) continue;
+      const next = await loadFile(path, d);
+      if (next && next !== d) {
+        app.docs.set(path, next);
+        if (path === app.current) {
+          app.current = null;
+          await openFile(path);
+        }
+      }
+    }
+    if (!app.current) await openFile(m.main);
   } else {
     // Reconnected: pick up anything that changed while we were away.
     for (const [path, d] of app.docs) {
       if (d.binary || d.dirty) continue;
       const r = await request({ type: 'open', path }, 'opened');
-      if (typeof r.content === 'string') applyExternal(path, r.content);
+      if (typeof r?.content === 'string') applyExternal(path, r.content);
     }
   }
   if (m.compiling) handlers['compile-start']();
   if (m.compile) onCompileDone(m.compile);
-  handlers['live-state']({ running: m.live });
+  if (!app.remote) handlers['live-state']({ running: m.live });
   app.terminalStarted = false;
   setClaudeOpen(app.claudeOpen);
 };

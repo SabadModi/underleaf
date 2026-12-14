@@ -11,10 +11,8 @@ if ($major -lt 20) {
 }
 
 Set-Location $AppDir
-if (-not (Test-Path node_modules)) {
-  & npm install --no-audit --no-fund
-  if ($LASTEXITCODE -ne 0) { throw 'underleaf: npm install failed.' }
-}
+& npm install --no-audit --no-fund
+if ($LASTEXITCODE -ne 0) { throw 'underleaf: npm install failed.' }
 & node build.mjs
 if ($LASTEXITCODE -ne 0) { throw 'underleaf: the front-end build failed.' }
 
